@@ -8,6 +8,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show DeviceOrientation;
 import 'package:google_mlkit_commons/google_mlkit_commons.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+// import 'package:audioplayers/audioplayers.dart'; // HAPUS
+import 'package:flutter_tts/flutter_tts.dart'; // TTS: TAMBAH
+
+// === Screen Recording & Save-As ===
+import 'package:flutter_screen_recording/flutter_screen_recording.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:file_saver/file_saver.dart';
+
+enum WorkoutMode { pushUp, jumpSquat }
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -30,6 +40,9 @@ class _PushUpCounterPageState extends State<PushUpCounterPage> {
   CameraController? _controller;
   late final PoseDetector _poseDetector;
 
+  // late final AudioPlayer _player; // HAPUS
+  late final FlutterTts _tts; // TTS: TAMBAH
+
   bool _isProcessing = false;
   Pose? _latestPose;
 
@@ -46,11 +59,21 @@ class _PushUpCounterPageState extends State<PushUpCounterPage> {
   DateTime? _lastDownAt;
   DateTime? _lastRepAt;
 
-  // Tuning
-  static const double downAngleThresh = 70;
-  static const double upAngleThresh = 160;
+  // Mode
+  WorkoutMode _mode = WorkoutMode.pushUp;
+  List<bool> _modeSel = [true, false];
+
+  // Tuning Push-up
+  static const double downAngleThresh = 70;   // siku mengecil = turun
+  static const double upAngleThresh = 160;    // siku lurus = naik
   static const int minDownHoldMs = 200;
   static const int minRepIntervalMs = 600;
+
+  // Tuning Jump Squat (pakai sudut lutut)
+  static const double squatDownAngleThresh = 75;   // lutut menekuk (dalam)
+  static const double squatUpAngleThresh   = 165;  // lutut lurus
+  static const int    squatMinDownHoldMs   = 150;
+  static const int    squatMinRepIntervalMs= 700;
 
   // Mirror preview & overlay saat kamera depan
   static const bool mirrorPreviewForFront = true;
@@ -67,17 +90,54 @@ class _PushUpCounterPageState extends State<PushUpCounterPage> {
   String _dbgFmt = '';
   int _dbgPlanes = 0;
 
+  // ====== Screen Recording state ======
+  bool _isRecording = false;
+  Timer? _recTimer;
+  int _recSeconds = 0;
+  String? _lastSavedPath;
+  String _fmtTime(int s) =>
+      '${(s ~/ 60).toString().padLeft(2, '0')}:${(s % 60).toString().padLeft(2, '0')}';
+
   @override
   void initState() {
     super.initState();
     _poseDetector = PoseDetector(
-      options:  PoseDetectorOptions(
+      options: PoseDetectorOptions(
         mode: PoseDetectionMode.stream,
         model: PoseDetectionModel.base,
       ),
     );
+    WakelockPlus.enable();
+
+    // _player = AudioPlayer()..setReleaseMode(ReleaseMode.stop); // HAPUS
+    _tts = FlutterTts(); // TTS: init
+    _setupTts();         // TTS: config
+
     _initCamera();
   }
+
+  // TTS: konfigurasi awal
+  Future<void> _setupTts() async {
+    try {
+      await _tts.setLanguage('id-ID');   // gunakan bahasa Indonesia
+    } catch (_) {
+      // fallback kalau 'id-ID' tidak tersedia
+      await _tts.setLanguage('en-US');
+    }
+    await _tts.setSpeechRate(0.5);       // kecepatan bicara
+    await _tts.setPitch(1.0);            // tinggi nada
+    await _tts.setVolume(1.0);           // volume
+    await _tts.awaitSpeakCompletion(true);
+  }
+
+  // TTS: ucapkan angka counter sekarang
+  Future<void> _speakCount() async {
+    try { await _tts.stop(); } catch (_) {}
+    await _tts.speak('$_count');
+  }
+
+  // HAPUS seluruh metode _playCounterSound()
+  // Future<void> _playCounterSound() async { ... }
 
   Future<void> _initCamera() async {
     // Pakai kamera depan
@@ -249,8 +309,17 @@ class _PushUpCounterPageState extends State<PushUpCounterPage> {
     return out;
   }
 
-  // ===== push-up counter logic =====
+  // ====== MODE SWITCH ======
   void _updateCounterFromPose(Pose pose) {
+    if (_mode == WorkoutMode.pushUp) {
+      _updatePushUpFromPose(pose);
+    } else {
+      _updateJumpSquatFromPose(pose);
+    }
+  }
+
+  // ===== push-up logic =====
+  void _updatePushUpFromPose(Pose pose) {
     final left = _elbowAngle(
       pose.landmarks[PoseLandmarkType.leftShoulder],
       pose.landmarks[PoseLandmarkType.leftElbow],
@@ -266,6 +335,7 @@ class _PushUpCounterPageState extends State<PushUpCounterPage> {
 
     final now = DateTime.now();
 
+    // filter posisi: bahu & pinggul tidak beda jauh (orientasi push-up)
     final ls = pose.landmarks[PoseLandmarkType.leftShoulder];
     final rs = pose.landmarks[PoseLandmarkType.rightShoulder];
     final lh = pose.landmarks[PoseLandmarkType.leftHip];
@@ -294,6 +364,56 @@ class _PushUpCounterPageState extends State<PushUpCounterPage> {
         if (heldLongEnough && intervalOk) {
           _count += 1;
           _lastRepAt = now;
+          awaitSpeak(); // TTS: panggil
+        }
+      }
+      _isDown = false;
+    }
+  }
+
+  // TTS: wrapper untuk panggil _speakCount() tanpa warning await di non-async
+  void awaitSpeak() {
+    // tidak blocking pipeline kamera
+    unawaited(_speakCount());
+  }
+
+  // ===== jump squat logic (pakai sudut lutut) =====
+  void _updateJumpSquatFromPose(Pose pose) {
+    final lk = _kneeAngle(
+      pose.landmarks[PoseLandmarkType.leftHip],
+      pose.landmarks[PoseLandmarkType.leftKnee],
+      pose.landmarks[PoseLandmarkType.leftAnkle],
+    );
+    final rk = _kneeAngle(
+      pose.landmarks[PoseLandmarkType.rightHip],
+      pose.landmarks[PoseLandmarkType.rightKnee],
+      pose.landmarks[PoseLandmarkType.rightAnkle],
+    );
+    final angle = _pickAngle(lk, rk);
+    if (angle == null) return;
+
+    final now = DateTime.now();
+
+    // Turun (lutut menekuk) -> Naik (lutut lurus) = 1 rep
+    if (angle < squatDownAngleThresh) {
+      if (!_isDown) {
+        _isDown = true;
+        _lastDownAt = now;
+      }
+      return;
+    }
+
+    if (angle > squatUpAngleThresh) {
+      if (_isDown) {
+        final heldLongEnough = _lastDownAt != null &&
+            now.difference(_lastDownAt!).inMilliseconds >= squatMinDownHoldMs;
+        final intervalOk = _lastRepAt == null ||
+            now.difference(_lastRepAt!).inMilliseconds >= squatMinRepIntervalMs;
+
+        if (heldLongEnough && intervalOk) {
+          _count += 1;
+          _lastRepAt = now;
+          awaitSpeak(); // TTS: panggil
         }
       }
       _isDown = false;
@@ -306,6 +426,15 @@ class _PushUpCounterPageState extends State<PushUpCounterPage> {
       OffsetD(shoulder.x, shoulder.y),
       OffsetD(elbow.x, elbow.y),
       OffsetD(wrist.x, wrist.y),
+    );
+  }
+
+  double? _kneeAngle(PoseLandmark? hip, PoseLandmark? knee, PoseLandmark? ankle) {
+    if (hip == null || knee == null || ankle == null) return null;
+    return _angle(
+      OffsetD(hip.x, hip.y),
+      OffsetD(knee.x, knee.y),
+      OffsetD(ankle.x, ankle.y),
     );
   }
 
@@ -327,10 +456,95 @@ class _PushUpCounterPageState extends State<PushUpCounterPage> {
     return math.acos(cosAngle) * 180 / math.pi;
   }
 
+  void _resetStateOnModeChange() {
+    _isDown = false;
+    _lastDownAt = null;
+    _lastRepAt = null;
+    _count = 0;
+  }
+
+  // ===== Screen Recording: START / STOP =====
+  Future<void> _startRecording() async {
+    // Minta izin mic untuk rekam audio
+    if (Platform.isAndroid) {
+      final mic = await Permission.microphone.request();
+      if (!mic.isGranted) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Izin mikrofon diperlukan untuk merekam audio')),
+        );
+        return;
+      }
+    }
+
+    final name = 'workout_${DateTime.now().toIso8601String().replaceAll(':', '-')}';
+    final ok = await FlutterScreenRecording.startRecordScreenAndAudio(name);
+    if (ok) {
+      setState(() { _isRecording = true; _recSeconds = 0; });
+      _recTimer?.cancel();
+      _recTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() => _recSeconds++);
+      });
+    } else {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gagal mulai screen recording')),
+      );
+    }
+  }
+
+  Future<void> _stopRecording() async {
+    final path = await FlutterScreenRecording.stopRecordScreen;
+    _recTimer?.cancel();
+    if (!mounted) return;
+    setState(() { _isRecording = false; _lastSavedPath = path; });
+
+    if (path.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Rekaman tidak ditemukan')),
+      );
+      return;
+    }
+
+    // Simpan via Save As… picker (Android/iOS/Web/desktop)
+    await _saveWithPicker(path);
+  }
+
+  // ===== Save via FileSaver (Save As…) =====
+  Future<void> _saveWithPicker(String srcPath) async {
+    try {
+      final bytes = await File(srcPath).readAsBytes();
+      final name = 'workout_${DateTime.now().millisecondsSinceEpoch}';
+
+      final savedPath = await FileSaver.instance.saveAs(
+        name: name,
+        bytes: bytes,
+        ext: 'mp4',
+        mimeType: MimeType.mp4Video,
+      );
+
+      // Opsional: hapus file sumber (plugin rekam biasanya taruh di cache/temp)
+      try { await File(srcPath).delete(); } catch (_) {}
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Disimpan ke: $savedPath')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal menyimpan: $e')),
+      );
+    }
+  }
+
   @override
   void dispose() {
     _controller?.dispose();
     _poseDetector.close();
+    // _player.dispose(); // HAPUS
+    try { _tts.stop(); } catch (_) {}
+    _recTimer?.cancel();
     super.dispose();
   }
 
@@ -373,15 +587,82 @@ class _PushUpCounterPageState extends State<PushUpCounterPage> {
             else
               CameraPreview(_controller!),
 
-         
+            // === Rekaman Badge (Timer) ===
+            if (_isRecording)
+              Positioned(
+                top: 12, left: 0, right: 0,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: Colors.red.withOpacity(0.85),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.fiber_manual_record, color: Colors.white, size: 16),
+                          const SizedBox(width: 8),
+                          Text(_fmtTime(_recSeconds),
+                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
 
+            // Counter
             Positioned(top: 16, left: 16, child: _CounterBadge(count: _count)),
+
+            // Mode selector
+            Positioned(
+              top: 16,
+              right: 16,
+              child: ToggleButtons(
+                isSelected: _modeSel,
+                borderRadius: BorderRadius.circular(12),
+                constraints: const BoxConstraints(minHeight: 36, minWidth: 0),
+                onPressed: (i) {
+                  setState(() {
+                    _mode = i == 0 ? WorkoutMode.pushUp : WorkoutMode.jumpSquat;
+                    _modeSel = [i == 0, i == 1];
+                    _resetStateOnModeChange();
+                  });
+                },
+                children: const [
+                  Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 12),
+                    child: Text('Push-up'),
+                  ),
+                  Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 12),
+                    child: Text('Squat'),
+                  ),
+                ],
+              ),
+            ),
+
+            // Status text
             Positioned(
               bottom: 12,
               left: 12,
               child: Text(
-                'Test Mode\n${_latestPose == null ? 'No pose' : 'Pose ok'} • raufendro-dev pushup_counter',
+                '${_mode == WorkoutMode.pushUp ? 'Push-up' : 'Squat'} • ${_latestPose == null ? 'No pose' : 'Pose ok'} • raufendro-dev',
                 style: const TextStyle(color: Colors.white70, fontSize: 12),
+              ),
+            ),
+
+            // === Tombol Record / Stop ===
+            Positioned(
+              right: 16,
+              bottom: 16,
+              child: FloatingActionButton.extended(
+                backgroundColor: _isRecording ? Colors.red : Colors.green,
+                icon: Icon(_isRecording ? Icons.stop : Icons.videocam),
+                label: Text(_isRecording ? 'Stop' : 'Record'),
+                onPressed: _isRecording ? _stopRecording : _startRecording,
               ),
             ),
           ],
@@ -415,6 +696,7 @@ class _CounterBadge extends StatelessWidget {
   }
 }
 
+// Painter tidak dipakai (skeleton dimatikan), tapi disimpan jika nanti ingin overlay.
 class PosePainter extends CustomPainter {
   final Pose? pose;                 // boleh null
   final Size? rawImageSize;         // ukuran dari CameraImage (belum di-rotate)
@@ -429,22 +711,18 @@ class PosePainter extends CustomPainter {
   });
 
   static const _bones = <List<PoseLandmarkType>>[
-    // Torso
     [PoseLandmarkType.leftShoulder, PoseLandmarkType.rightShoulder],
     [PoseLandmarkType.leftHip, PoseLandmarkType.rightHip],
     [PoseLandmarkType.leftShoulder, PoseLandmarkType.leftHip],
     [PoseLandmarkType.rightShoulder, PoseLandmarkType.rightHip],
-    // Lengan
     [PoseLandmarkType.leftShoulder, PoseLandmarkType.leftElbow],
     [PoseLandmarkType.leftElbow, PoseLandmarkType.leftWrist],
     [PoseLandmarkType.rightShoulder, PoseLandmarkType.rightElbow],
     [PoseLandmarkType.rightElbow, PoseLandmarkType.rightWrist],
-    // Kaki
     [PoseLandmarkType.leftHip, PoseLandmarkType.leftKnee],
     [PoseLandmarkType.leftKnee, PoseLandmarkType.leftAnkle],
     [PoseLandmarkType.rightHip, PoseLandmarkType.rightKnee],
     [PoseLandmarkType.rightKnee, PoseLandmarkType.rightAnkle],
-    // Kepala
     [PoseLandmarkType.leftEye, PoseLandmarkType.rightEye],
     [PoseLandmarkType.leftEar, PoseLandmarkType.leftEye],
     [PoseLandmarkType.rightEar, PoseLandmarkType.rightEye],
@@ -459,7 +737,6 @@ class PosePainter extends CustomPainter {
     final img = rawImageSize!;
     final rot = rotation!;
 
-    // Ukuran efektif setelah rotasi (untuk scaling)
     final bool rot90 = rot == InputImageRotation.rotation90deg;
     final bool rot270 = rot == InputImageRotation.rotation270deg;
     final Size eff = (rot90 || rot270) ? Size(img.height, img.width) : img;
@@ -473,13 +750,12 @@ class PosePainter extends CustomPainter {
     final sx = size.width / eff.width;
     final sy = size.height / eff.height;
 
-    // Peta titik (x,y) mentah → ruang setelah rotasi (sesuai preview portrait)
     Offset _mapPoint(double x, double y) {
       double rx = x, ry = y;
       switch (rot) {
         case InputImageRotation.rotation0deg:
           break;
-        case InputImageRotation.rotation90deg:  // 90° CW
+        case InputImageRotation.rotation90deg:
           rx = img.height - y;
           ry = x;
           break;
@@ -487,7 +763,7 @@ class PosePainter extends CustomPainter {
           rx = img.width - x;
           ry = img.height - y;
           break;
-        case InputImageRotation.rotation270deg: // 270° CW
+        case InputImageRotation.rotation270deg:
           rx = y;
           ry = img.width - x;
           break;
@@ -509,14 +785,12 @@ class PosePainter extends CustomPainter {
       return _mapPoint(lm.x, lm.y);
     }
 
-    // bones
     for (final pair in _bones) {
       final a = p(pair[0]);
       final b = p(pair[1]);
       if (a != null && b != null) canvas.drawLine(a, b, bonePaint);
     }
 
-    // keypoints
     for (final e in pose!.landmarks.entries) {
       final pt = p(e.key);
       if (pt != null) canvas.drawCircle(pt, 4, dotPaint);
